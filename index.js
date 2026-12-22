@@ -1,142 +1,265 @@
-// A Telegram bot you can deploy in one click and then make your own.
-//
-// Two ways to receive updates:
-//   polling (default): the bot asks Telegram for updates. Works everywhere,
-//     needs no web address, fine for almost every bot.
-//   webhook: Telegram pushes updates to https://<your app>/telegram. Set
-//     TELEGRAM_MODE=webhook and WEBHOOK_URL to the app's public address.
-//
-// Handlers live in src/commands.js. This file only wires things up.
+// ربات ارسال زمان‌دار بنر - بدون هیچ کتابخانه (Node.js 22 به بالا)
+const fs = process.getBuiltinModule("fs");
 
-import http from "node:http"
-import { Bot, webhookCallback } from "grammy"
-import { registerCommands } from "./src/commands.js"
+const TOKEN = process.env.TELEGRAM_BOT_TOKEN; // از تنظیمات پنل خوانده می‌شود
+const CODE = "238971"; // رمز مدیر شدن
+const DB = fs.existsSync("/data") ? "/data/banner.json" : "banner.json";
 
-const token = process.env.TELEGRAM_BOT_TOKEN
-if (!token) {
-  console.error("TELEGRAM_BOT_TOKEN is missing. Open Telegram, talk to @BotFather, send /newbot, and set the token it gives you as an environment variable.")
-  process.exit(1)
+const state = {
+  admin: 0, banner: null, buttons: [], groups: {},
+  interval: 30, active: false, nextRun: 0, deletePrev: true,
+};
+let waiting = null;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const save = () => {
+  fs.writeFileSync(DB + ".tmp", JSON.stringify(state));
+  fs.renameSync(DB + ".tmp", DB);
+};
+
+async function api(method, params = {}, timeout = 20) {
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(timeout * 1000),
+    });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, description: String(e.message) };
+  }
 }
 
-const mode = (process.env.TELEGRAM_MODE || "polling").trim().toLowerCase()
-const bot = new Bot(token)
+const say = (text, keyboard) =>
+  api("sendMessage", {
+    chat_id: state.admin, text,
+    ...(keyboard && { reply_markup: { inline_keyboard: keyboard } }),
+  });
 
-registerCommands(bot)
+const btn = (text, data) => ({ text, callback_data: data });
 
-bot.catch((err) => {
-  console.error("[bot] error while handling an update:", err.error ?? err)
-})
+function panel() {
+  return say(
+    `پنل مدیریت\n\nوضعیت: ${state.active ? "🟢 روشن" : "🔴 خاموش"}\n` +
+    `بنر: ${state.banner ? "ثبت شده ✅" : "ندارد ❌"}\n` +
+    `تعداد دکمه‌ها: ${state.buttons.flat().length}\n` +
+    `تعداد گروه‌ها: ${Object.keys(state.groups).length}\n` +
+    `فاصله ارسال: هر ${state.interval} دقیقه`,
+    [
+      [btn("🖼 ثبت بنر", "banner"), btn("🔘 دکمه شیشه‌ای", "buttons")],
+      [btn("۱۰ دقیقه", "i10"), btn("۳۰ دقیقه", "i30"), btn("۱ ساعت", "i60")],
+      [btn("⏱ زمان دلخواه", "interval"), btn("👁 پیش‌نمایش", "preview")],
+      [btn(state.active ? "⏹ توقف" : "▶️ شروع", "toggle"), btn("🚀 ارسال فوری", "now")],
+      [btn(`🗑 حذف بنر قبلی: ${state.deletePrev ? "بله" : "خیر"}`, "del")],
+      [btn("👥 لیست گروه‌ها", "groups")],
+    ]);
+}
 
-function explain(err) {
-  const code = err?.error_code ?? err?.response?.error_code
-  if (code === 401) {
-    console.error("Telegram rejected the token (401 Unauthorized). Copy it again from @BotFather; a revoked token stops working at once.")
-  } else if (code === 404) {
-    console.error("Telegram answered 404: the token is not a bot token. It looks like 123456789:AAF... and comes from @BotFather.")
-  } else {
-    console.error("[bot] could not reach Telegram:", err?.message ?? err)
+function sendBanner(chatId) {
+  const b = state.banner;
+  const params = { chat_id: chatId };
+  if (state.buttons.length) params.reply_markup = { inline_keyboard: state.buttons };
+  if (b.type === "text")
+    return api("sendMessage", { ...params, text: b.text, entities: b.entities });
+  const method = "send" + b.type[0].toUpperCase() + b.type.slice(1);
+  return api(method, { ...params, [b.type]: b.fileId, caption: b.text, caption_entities: b.entities });
+}
+
+async function broadcast() {
+  let ok = 0, fail = 0;
+  for (let [id, group] of Object.entries(state.groups)) {
+    let res = await sendBanner(id);
+    const info = res.parameters || {};
+    if (res.error_code === 429) {
+      await sleep(((info.retry_after || 5) + 1) * 1000);
+      res = await sendBanner(id);
+    } else if (info.migrate_to_chat_id) {
+      delete state.groups[id];
+      id = String(info.migrate_to_chat_id);
+      group.last = null;
+      state.groups[id] = group;
+      res = await sendBanner(id);
+    }
+    if (res.ok) {
+      ok++;
+      if (state.deletePrev && group.last)
+        await api("deleteMessage", { chat_id: id, message_id: group.last });
+      group.last = res.result.message_id;
+    } else {
+      fail++;
+      console.log("send error", id, res.description);
+      if (res.error_code === 403 || String(res.description).includes("chat not found"))
+        delete state.groups[id];
+    }
+    await sleep(100);
   }
+  save();
+  return { ok, fail };
+}
+
+function parseButtons(text) {
+  const rows = [];
+  for (const line of text.trim().split("\n")) {
+    const row = [];
+    for (const part of line.split("|")) {
+      const i = part.lastIndexOf(" - ");
+      if (i < 0) return null;
+      let url = part.slice(i + 3).trim();
+      if (url.startsWith("@")) url = "https://t.me/" + url.slice(1);
+      else if (url.startsWith("t.me/")) url = "https://" + url;
+      if (!/^(https?|tg):\/\//.test(url)) return null;
+      row.push({ text: part.slice(0, i).trim(), url });
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function extractBanner(m) {
+  for (const type of ["photo", "video", "animation"]) {
+    if (!m[type]) continue;
+    const media = type === "photo" ? m.photo.at(-1) : m[type];
+    return { type, fileId: media.file_id, text: m.caption || "", entities: m.caption_entities || [] };
+  }
+  return m.text ? { type: "text", text: m.text, entities: m.entities || [] } : null;
+}
+
+async function preview() {
+  if (!state.banner) return say("اول بنر را ثبت کن.");
+  const res = await sendBanner(state.admin);
+  if (!res.ok) await say("خطا: " + res.description);
+}
+
+function addGroup(chat) {
+  state.groups[chat.id] ||= { title: chat.title, last: null };
+  save();
+}
+
+function setInterval_(minutes) {
+  state.interval = minutes;
+  state.nextRun = Date.now() + minutes * 60000;
+  save();
+}
+
+async function onMessage(m) {
+  const text = m.text || "";
+  const user = m.from?.id;
+  if (["group", "supergroup"].includes(m.chat.type)) {
+    if (user === state.admin && text.split("@")[0] === "/add") {
+      addGroup(m.chat);
+      await say(`✅ گروه ثبت شد: ${m.chat.title}`);
+    }
+    return;
+  }
+  if (m.chat.type !== "private") return;
+  if (!state.admin && text === `/start ${CODE}`) {
+    state.admin = user;
+    save();
+    return panel();
+  }
+  if (user !== state.admin) return;
+  if (["/start", "/panel", "/cancel"].includes(text)) {
+    waiting = null;
+  } else if (waiting === "banner") {
+    const banner = extractBanner(m);
+    if (!banner) return say("فقط متن، عکس، ویدیو یا گیف بفرست. /cancel");
+    state.banner = banner;
+    waiting = null;
+    save();
+    await preview();
+  } else if (waiting === "buttons") {
+    const rows = text.trim() === "حذف" ? [] : parseButtons(text);
+    if (!rows) return say("فرمت اشتباه است. مثال:\nکانال ما - https://t.me/example\n/cancel");
+    state.buttons = rows;
+    waiting = null;
+    save();
+    await preview();
+  } else if (waiting === "interval") {
+    // ارقام فارسی و عربی هم قبول می‌شود
+    const n = Number(text.replace(/[۰-۹٠-٩]/g, (d) => d.charCodeAt(0) & 15));
+    if (!Number.isInteger(n) || n < 1) return say("یک عدد (دقیقه) بفرست. /cancel");
+    setInterval_(n);
+    waiting = null;
+  }
+  await panel();
+}
+
+async function onCallback(q) {
+  await api("answerCallbackQuery", { callback_query_id: q.id });
+  if (q.from.id !== state.admin) return;
+  const data = q.data;
+  waiting = null;
+  if (["banner", "buttons", "interval"].includes(data)) {
+    waiting = data;
+    return say({
+      banner: "بنر را بفرست (متن، عکس، ویدیو یا گیف همراه کپشن).",
+      buttons: "هر خط یک ردیف دکمه است:\nمتن دکمه - لینک\nبرای دو دکمه کنار هم:\n" +
+        "کانال - @example | سایت - https://example.com\n\nبرای حذف دکمه‌ها بنویس: حذف",
+      interval: "هر چند دقیقه ارسال شود؟ (مثلا 45)",
+    }[data]);
+  }
+  if (["i10", "i30", "i60"].includes(data)) setInterval_(Number(data.slice(1)));
+  else if (data === "preview") return preview();
+  else if (data === "toggle") {
+    if (!state.active && !state.banner) return say("اول بنر را ثبت کن.");
+    state.active = !state.active;
+    state.nextRun = 0;
+  } else if (data === "now") {
+    if (!state.banner) return say("اول بنر را ثبت کن.");
+    const { ok, fail } = await broadcast();
+    state.nextRun = Date.now() + state.interval * 60000;
+    await say(`ارسال شد ✅ موفق: ${ok} | ناموفق: ${fail}`);
+  } else if (data === "del") state.deletePrev = !state.deletePrev;
+  else if (data === "groups") {
+    const names = Object.values(state.groups).map((g) => "• " + g.title).join("\n");
+    return say(names.slice(0, 4000) || "هنوز گروهی ثبت نشده.");
+  }
+  save();
+  await panel();
+}
+
+function onMember({ chat, new_chat_member }) {
+  if (!["group", "supergroup"].includes(chat.type)) return;
+  if (["left", "kicked"].includes(new_chat_member.status)) {
+    delete state.groups[chat.id];
+    save();
+  } else addGroup(chat);
 }
 
 async function main() {
-  let me
-  try {
-    me = await bot.api.getMe()
-  } catch (err) {
-    explain(err)
-    process.exit(1)
-  }
-  console.log(`[bot] logged in as @${me.username} (${mode} mode)`)
-
-  if (mode === "webhook") {
-    const url = (process.env.WEBHOOK_URL || "").trim().replace(/\/$/, "")
-    if (!url.startsWith("https://")) {
-      console.error("WEBHOOK_URL is missing or not https. Set it to the app's public address, for example https://my-bot.fadehost.app")
-      process.exit(1)
-    }
-    const secret = (process.env.WEBHOOK_SECRET || "").trim() || undefined
-    const port = Number(process.env.PORT || 3000)
-    const handle = webhookCallback(bot, "http", { secretToken: secret })
-
-    http
-      .createServer((req, res) => {
-        if (req.method === "POST" && req.url === "/telegram") return handle(req, res)
-        if (req.method === "GET" && req.url === "/") {
-          res.writeHead(200, { "content-type": "text/plain" })
-          return res.end(`@${me.username} is running`)
-        }
-        res.writeHead(404)
-        res.end()
-      })
-      .listen(port, () => console.log(`[bot] webhook server listening on port ${port}`))
-
-    await bot.api.setWebhook(`${url}/telegram`, { secret_token: secret })
-    console.log(`[bot] webhook set to ${url}/telegram`)
-    return
-  }
-
-  // Polling: make sure no webhook is left over from an earlier webhook run.
-  await bot.api.deleteWebhook().catch(() => {})
-
-  // Telegram gives a bot's updates to one poller at a time. When the same
-  // token is already running somewhere else (your own computer, another
-  // host, a second copy of this app), Telegram answers 409 and this copy
-  // loses. It does not crash over that: it waits, asks again less and less
-  // often, and takes over by itself once the other copy has stopped.
-  let wait = 20
-  let waitingForOther = false
+  if (fs.existsSync(DB)) Object.assign(state, JSON.parse(fs.readFileSync(DB, "utf8")));
+  console.log("[bot] banner bot started");
+  let offset = 0;
   for (;;) {
-    const began = Date.now()
-    let settled
-    try {
-      await bot.start({
-        onStart: () => {
-          if (!waitingForOther) {
-            console.log("[bot] polling for updates")
-            return
-          }
-          // The library reports a start before the first poll is answered,
-          // so only a poll that survives a while means the other copy is gone.
-          settled = setTimeout(() => {
-            waitingForOther = false
-            wait = 20
-            console.log("[bot] the other copy has stopped, this one is receiving updates now")
-          }, 45_000)
-        },
-      })
-      return
-    } catch (err) {
-      clearTimeout(settled)
-      const code = err?.error_code ?? err?.response?.error_code
-      if (code === 401 || code === 404) {
-        explain(err)
-        process.exit(1)
+    let wait = 50;
+    if (state.active && state.banner) {
+      if (Date.now() >= state.nextRun) {
+        state.nextRun = Date.now() + state.interval * 60000;
+        await broadcast();
       }
-      // It had been running fine for a while: this is a new episode.
-      if (Date.now() - began > 120_000) {
-        wait = 20
-        waitingForOther = false
+      wait = Math.max(0, Math.min(50, Math.floor((state.nextRun - Date.now()) / 1000)));
+    }
+    const res = await api("getUpdates", {
+      offset, timeout: wait,
+      allowed_updates: ["message", "callback_query", "my_chat_member"],
+    }, wait + 10);
+    if (!res.ok) {
+      console.log("poll error", res.description);
+      await sleep(5000);
+      continue;
+    }
+    for (const u of res.result) {
+      offset = u.update_id + 1;
+      try {
+        if (u.message) await onMessage(u.message);
+        else if (u.callback_query) await onCallback(u.callback_query);
+        else if (u.my_chat_member) onMember(u.my_chat_member);
+      } catch (e) {
+        console.log("update error", e.message);
       }
-      if (code === 409) {
-        if (!waitingForOther) {
-          console.error("[bot] another copy of this bot is running with the same token, and Telegram allows one at a time. Stop the other copy and this one takes over by itself. Nothing else needs to change here.")
-          waitingForOther = true
-        }
-      } else {
-        console.error("[bot] polling stopped:", err?.message ?? err)
-      }
-      console.error(`[bot] trying again in ${wait} seconds`)
-      await new Promise((resolve) => setTimeout(resolve, wait * 1000))
-      wait = Math.min(wait * 2, 300)
     }
   }
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    console.log(`[bot] ${signal}, stopping`)
-    bot.stop().finally(() => process.exit(0))
-  })
-}
-
-main()
+main();
